@@ -1,0 +1,8 @@
+/codex-request-queue
+/codex-request-queue.exe
+/dist/
+*.test
+*.log
+*.bak
+.env*
+.DS_Store
