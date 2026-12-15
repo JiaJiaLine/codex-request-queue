@@ -20,17 +20,19 @@ import (
 	"time"
 )
 
-const capacity = 14
-const period = 61 * time.Second
+const capacity = 12
+const period = 65 * time.Second
 
 type gate struct {
 	sync.Mutex
-	times                 []time.Time
-	pending               []chan struct{}
-	limit                 int
-	span                  time.Duration
-	resume                time.Time
-	sent, limited, waited int
+	times                          []time.Time
+	pending                        []chan struct{}
+	limit                          int
+	span                           time.Duration
+	resume                         time.Time
+	sent, limited, waited          int
+	maxRetries, retries, recovered int
+	penalty, successes             int
 }
 
 func (g *gate) trim(now time.Time) {
@@ -51,13 +53,36 @@ func (g *gate) remove(ch chan struct{}) {
 	}
 }
 
+// Call these helpers with the gate locked. Round spacing up to avoid
+// admitting an extra request at a fractional window boundary.
+func (g *gate) effective() int { return g.limit - g.penalty }
+
+func (g *gate) interval() time.Duration {
+	return 1 + (g.span-1)/time.Duration(g.effective())
+}
+
+func (g *gate) next() time.Time {
+	next := g.resume
+	if n := len(g.times); n > 0 {
+		if spaced := g.times[n-1].Add(g.interval()); spaced.After(next) {
+			next = spaced
+		}
+		if n >= g.effective() {
+			if release := g.times[n-g.effective()].Add(g.span); release.After(next) {
+				next = release
+			}
+		}
+	}
+	return next
+}
+
 // Only the head waiter has a closed channel. It rechecks the sliding
 // window and upstream cooldown before admitting one request.
 func (g *gate) take(ctx context.Context) bool {
 	ch := make(chan struct{})
 	g.Lock()
 	g.trim(time.Now())
-	if len(g.pending) > 0 || len(g.times) >= g.limit || time.Now().Before(g.resume) {
+	if len(g.pending) > 0 || time.Now().Before(g.next()) {
 		g.waited++
 	}
 	if len(g.pending) == 0 {
@@ -79,10 +104,7 @@ func (g *gate) take(ctx context.Context) bool {
 		}
 		now := time.Now()
 		g.trim(now)
-		next := g.resume
-		if len(g.times) >= g.limit && g.times[0].Add(g.span).After(next) {
-			next = g.times[0].Add(g.span)
-		}
+		next := g.next()
 		if !next.After(now) {
 			g.times = append(g.times, now)
 			g.sent++
@@ -99,9 +121,21 @@ func (g *gate) take(ctx context.Context) bool {
 }
 
 func (g *gate) feedback(r *http.Response) error {
+	g.Lock()
+	defer g.Unlock()
+	if r.StatusCode >= 200 && r.StatusCode < 300 {
+		if g.penalty > 0 && !time.Now().Before(g.resume) {
+			g.successes++
+			if g.successes >= 12 {
+				g.penalty--
+				g.successes = 0
+			}
+		}
+	} else {
+		g.successes = 0
+	}
 	if r.StatusCode == 429 {
-		g.Lock()
-		defer g.Unlock()
+		g.penalty = min(g.penalty+2, g.limit/2)
 		g.limited++
 		now := time.Now()
 		until := now.Add(g.span)
@@ -137,6 +171,12 @@ func (g *gate) status(w http.ResponseWriter, upstream string) {
 	g.trim(time.Now())
 	data := map[string]any{
 		"service":             "codex-request-queue",
+		"version":             "0.2.0",
+		"effective_limit":     g.effective(),
+		"interval_seconds":    g.interval().Seconds(),
+		"max_retries":         g.maxRetries,
+		"retries_total":       g.retries,
+		"recovered_total":     g.recovered,
 		"cc_switch_reachable": err == nil,
 		"limit":               g.limit,
 		"window_seconds":      g.span.Seconds(),
@@ -161,7 +201,7 @@ func proxy(g *gate, upstream, host string) http.Handler {
 	transport.DialContext = (&net.Dialer{Timeout: 4 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	p := httputil.ReverseProxy{
 		Rewrite:   func(r *httputil.ProxyRequest) { r.SetURL(dest); r.Out.Host = upstream },
-		Transport: transport, FlushInterval: -1, ModifyResponse: g.feedback, ErrorLog: log.New(io.Discard, "", 0),
+		Transport: &retryTransport{base: transport, gate: g}, FlushInterval: -1, ErrorLog: log.New(io.Discard, "", 0),
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, e error) {
 			http.Error(w, "Local queue: local upstream unavailable", 502)
 		},
@@ -183,9 +223,6 @@ func proxy(g *gate, upstream, host string) http.Handler {
 			http.Error(w, "Missing authorization", 401)
 			return
 		}
-		if !g.take(r.Context()) {
-			return
-		}
 		p.ServeHTTP(w, r)
 	})
 }
@@ -194,15 +231,16 @@ func main() {
 	port := flag.Int("port", 15729, "local listening port on 127.0.0.1")
 	upstream := flag.Int("upstream-port", 15721, "local provider proxy port on 127.0.0.1")
 	limit := flag.Int("limit", capacity, "requests allowed per sliding window")
-	span := flag.Duration("window", period, "sliding window duration, e.g. 61s or 2m")
+	span := flag.Duration("window", period, "sliding window duration, e.g. 65s or 2m")
+	retries := flag.Int("retries", 2, "extra attempts for temporary HTTP 429 responses (0–5)")
 	flag.Parse()
-	if flag.NArg() != 0 || *port < 1 || *port > 65535 || *upstream < 1 || *upstream > 65535 || *port == *upstream || *limit < 1 || *span <= 0 {
-		fmt.Fprintln(os.Stderr, "Choose distinct ports (1–65535), a positive limit and a positive window.")
+	if flag.NArg() != 0 || *retries < 0 || *retries > 5 || *port < 1 || *port > 65535 || *upstream < 1 || *upstream > 65535 || *port == *upstream || *limit < 1 || *span <= 0 {
+		fmt.Fprintln(os.Stderr, "Choose distinct ports (1–65535), a positive limit and window, and 0–5 retries.")
 		os.Exit(2)
 	}
 	local := "127.0.0.1:" + strconv.Itoa(*port)
 	target := "127.0.0.1:" + strconv.Itoa(*upstream)
-	g := &gate{limit: *limit, span: *span}
+	g := &gate{limit: *limit, span: *span, maxRetries: *retries}
 	server := http.Server{Addr: local, Handler: proxy(g, target, local), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
 	ln, err := net.Listen("tcp4", local)
 	if err != nil {

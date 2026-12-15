@@ -42,4 +42,4 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
             --title "Codex Request Queue $GITHUB_REF_NAME" \
-            --notes "Choose darwin for macOS, windows for Windows, or linux for Linux. Use arm64 for Apple Silicon and other ARM64 devices, amd64 for Intel and AMD x64. Each archive includes English and Chinese setup instructions. Check SHA256SUMS before running. These are unsigned community builds."
+            --notes-file CHANGELOG.md

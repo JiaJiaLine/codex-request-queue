@@ -2,35 +2,35 @@
 
 [简体中文](README.zh-CN.md) · [Download](https://github.com/JiaJiaLine/codex-request-queue/releases/latest) · [MIT](LICENSE)
 
-A small, independent Go proxy for people running **Codex through CC Switch** or another local HTTP proxy. When several agents share a requests-per-minute budget, excess requests wait in FIFO order. Streaming responses pass through immediately.
+A small, independent Go proxy for people running **Codex through CC Switch** or another local HTTP proxy. It spaces out requests from multiple agents in the order they arrive. Streaming responses pass through immediately.
 
 ```text
 Codex  ──▶  127.0.0.1:15729  ──▶  127.0.0.1:15721  ──▶  provider
             shared queue           CC Switch
 ```
 
-With the defaults, a burst of 20 requests sends 14 immediately and leaves 6 waiting until capacity opens up. The queue tracks a rolling 61 seconds. Tune both values for your provider.
+**v0.2.0** spreads 12 requests over a rolling 65-second window by default. If three requests arrive together at an idle queue, the first starts immediately, the second after about 5.42 seconds and the third after 10.83 seconds. Tune the rate to your provider’s limits.
 
 ## Quick start
 
 1. Confirm your existing local proxy works with Codex. Check its port and save your original provider URL. This tool requires a trusted local HTTP upstream that accepts Bearer authentication and the Responses API over HTTP/SSE.
 2. Download the archive for your system from [Releases](https://github.com/JiaJiaLine/codex-request-queue/releases/latest). Use **darwin** for macOS, **amd64** for Intel/AMD x64, and **arm64** for Apple Silicon or Windows/Linux on ARM64. Compare the archive's SHA-256 with `SHA256SUMS` using `shasum -a 256`, `sha256sum` or PowerShell's `Get-FileHash`. Binaries are unsigned. You can also build from source below.
-3. Extract the archive, open a terminal in the extracted folder and run the command for your system. Leave this terminal open.
+3. Extract the archive, open a terminal in the extracted folder and run the command for your system. Replace 15721 with your local proxy’s port and leave this terminal open.
 
 **macOS / Linux**
 
 ```sh
-./codex-request-queue -upstream-port 15721 -limit 14 -window 61s
+./codex-request-queue -upstream-port 15721 -limit 12 -window 65s -retries 2
 ```
 
 **Windows PowerShell**
 
 ```powershell
-.\codex-request-queue.exe -upstream-port 15721 -limit 14 -window 61s
+.\codex-request-queue.exe -upstream-port 15721 -limit 12 -window 65s -retries 2
 ```
 
 4. In another terminal, run `curl http://127.0.0.1:15729/healthz` (PowerShell users can use `curl.exe`). Check that `cc_switch_reachable` is true. This checks TCP connectivity only.
-5. In your **existing active provider** under `~/.codex/config.toml`, replace just the local `base_url` line with the line below. Keep credentials unchanged. Leave CC Switch pointing to its existing provider to avoid a loop.
+5. Back up `~/.codex/config.toml`. In the **active provider** section, replace just the local `base_url` line with the line below. Keep credentials unchanged. Leave CC Switch pointing to its existing provider to avoid a loop.
 
 ```toml
 base_url = "http://127.0.0.1:15729/v1"
@@ -46,12 +46,32 @@ base_url = "http://127.0.0.1:15729/v1"
 | --- | --- | --- |
 | `-port` | 15729 | Local listener on 127.0.0.1 |
 | `-upstream-port` | 15721 | Local HTTP proxy on 127.0.0.1 |
-| `-limit` | 14 | Shared number of request starts per window |
-| `-window` | 61s | Rolling window, e.g. 30s or 2m |
+| `-limit` | 12 | Maximum request starts per window, including retries |
+| `-window` | 65s | Rolling window, e.g. 30s or 2m |
+| `-retries` | 2 | Extra attempts per eligible request, from 0 (off) to 5 |
 
-- Each process keeps its own in-memory counters. `queued` shows current waiters, `waited_total` counts waits and `upstream_429` counts 429 responses. A restart resets these counters.
-- A 429 goes back to the caller. Later admissions pause for at least one window, extended by a longer Retry-After value (capped at 24 hours). The queue does not replay the failed request. Long waits can exceed client timeouts.
-- It cannot increase quotas, coordinate other devices, fix token or billing limits, or see retries inside the upstream. WebSockets are unsupported. Use a provider configured for HTTP streaming.
+## What happens after a 429?
+
+- **The entire queue** pauses new requests for at least one window. A longer `Retry-After` extends the pause, with the header value capped at 24 hours.
+- Each 429 lowers the current limit by 2, down to half the configured limit rounded up. With defaults, the limit falls from 12 to 10, then 8, then 6. Every 12 consecutive 2xx responses raise it by 1 up to the configured limit.
+- **Only `POST /v1/responses`** can retry a rate-limit 429. Each retry joins the back of the queue and counts toward the same limit. Canceling the request stops the wait. Client timeouts can end it before a retry starts.
+- The queue keeps up to 16 MiB of each request body in memory for retries. It skips retries for larger bodies, explicit `insufficient_quota` or billing errors, network failures, 5xx responses and streams that have already started.
+
+## Reading `/healthz`
+
+| Fields | Meaning |
+| --- | --- |
+| `limit`, `window_seconds`, `max_retries` | Configured limits |
+| `effective_limit`, `interval_seconds` | Current limit and spacing between starts |
+| `queued`, `in_window`, `cooldown_seconds` | Requests waiting, attempts in the current window and seconds left on pause |
+| `forwarded_total`, `waited_total` | Total attempts forwarded and total waits |
+| `upstream_429`, `retries_total`, `recovered_total` | Upstream 429s, retry attempts and requests that received a 2xx after retrying |
+
+Each process keeps its own counters in memory. Restarting resets them.
+
+## Scope and privacy
+
+- The queue cannot increase quotas, coordinate other devices, fix token or billing limits, or see retries inside the upstream. WebSockets are unsupported. Use a provider configured for HTTP streaming.
 - This proxy handles credentials and message content in memory. It forwards the Bearer header, uses no telemetry and logs no payloads. The listener accepts local clients without validating the token. Use only on trusted machines with a trusted upstream. Keep the listener and upstream ports distinct.
 
 ## Build and test

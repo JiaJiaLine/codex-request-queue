@@ -51,3 +51,30 @@ func TestRetryAfterDateBound(t *testing.T) {
 		t.Fatal("unbounded retry date")
 	}
 }
+
+func TestAdaptivePacing(t *testing.T) {
+	g := &gate{limit: 12, span: 65 * time.Second}
+	at := time.Now()
+	g.times = []time.Time{at}
+	if delay := g.next().Sub(at); delay != 5416666667*time.Nanosecond {
+		t.Fatalf("initial spacing: %v", delay)
+	}
+	for _, want := range []int{10, 8, 6, 6} {
+		g.feedback(&http.Response{StatusCode: 429})
+		if g.effective() != want {
+			t.Fatalf("effective limit is %d, expected %d", g.effective(), want)
+		}
+	}
+	success := &http.Response{StatusCode: 200}
+	g.feedback(success)
+	if g.successes != 0 {
+		t.Fatal("counted an in-flight response during cooldown")
+	}
+	g.resume = time.Time{}
+	for i := 1; i <= 84; i++ {
+		g.feedback(success)
+		if g.effective() != min(12, 6+i/12) {
+			t.Fatalf("wrong recovery at response %d", i)
+		}
+	}
+}
