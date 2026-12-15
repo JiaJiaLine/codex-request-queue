@@ -50,7 +50,7 @@ base_url = "http://127.0.0.1:15729/v1"
 | `-window` | 61s | Rolling window, e.g. 30s or 2m |
 
 - Each process keeps its own in-memory counters. `queued` shows current waiters, `waited_total` counts waits and `upstream_429` counts 429 responses. A restart resets these counters.
-- A 429 goes back to the caller. Later admissions pause for at least one window, extended by a longer supported Retry-After value. The queue does not replay the failed request. Long waits can exceed client timeouts.
+- A 429 goes back to the caller. Later admissions pause for at least one window, extended by a longer Retry-After value (capped at 24 hours). The queue does not replay the failed request. Long waits can exceed client timeouts.
 - It cannot increase quotas, coordinate other devices, fix token or billing limits, or see retries inside the upstream. WebSockets are unsupported. Use a provider configured for HTTP streaming.
 - This proxy handles credentials and message content in memory. It forwards the Bearer header, uses no telemetry and logs no payloads. The listener accepts local clients without validating the token. Use only on trusted machines with a trusted upstream. Keep the listener and upstream ports distinct.
 

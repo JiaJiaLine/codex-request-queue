@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -102,14 +103,21 @@ func (g *gate) feedback(r *http.Response) error {
 		g.Lock()
 		defer g.Unlock()
 		g.limited++
-		until := time.Now().Add(g.span)
+		now := time.Now()
+		until := now.Add(g.span)
 		raw := r.Header.Get("Retry-After")
 		if d, e := http.ParseTime(raw); e == nil && d.After(until) {
-			until = d
+			// Cap both forms of Retry-After at a day, without shortening the configured window.
+			if capAt := now.Add(24 * time.Hour); d.After(capAt) {
+				d = capAt
+			}
+			if d.After(until) {
+				until = d
+			}
 		}
 		if n, e := strconv.Atoi(raw); e == nil && n > 0 {
-			n = min(n, 86400)
-			if d := time.Now().Add(time.Duration(n) * time.Second); d.After(until) {
+			d := now.Add(time.Duration(min(n, 86400)) * time.Second)
+			if d.After(until) {
 				until = d
 			}
 		}
@@ -137,7 +145,7 @@ func (g *gate) status(w http.ResponseWriter, upstream string) {
 		"forwarded_total":     g.sent,
 		"waited_total":        g.waited,
 		"upstream_429":        g.limited,
-		"cooldown_seconds":    max(0, int(time.Until(g.resume).Seconds())),
+		"cooldown_seconds":    max(0, int(math.Ceil(time.Until(g.resume).Seconds()))),
 	}
 	g.Unlock()
 	w.Header().Set("Content-Type", "application/json")

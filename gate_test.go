@@ -41,3 +41,13 @@ func TestCooldown(t *testing.T) {
 		}
 	}
 }
+
+func TestRetryAfterDateBound(t *testing.T) {
+	g := &gate{span: time.Second}
+	start := time.Now()
+	future := start.Add(72 * time.Hour).UTC().Format(http.TimeFormat)
+	g.feedback(&http.Response{StatusCode: 429, Header: http.Header{"Retry-After": []string{future}}})
+	if g.resume.Before(start.Add(24*time.Hour)) || g.resume.After(time.Now().Add(24*time.Hour)) {
+		t.Fatal("unbounded retry date")
+	}
+}
