@@ -9,7 +9,7 @@ Codex  ──▶  127.0.0.1:15729  ──▶  127.0.0.1:15721  ──▶  provid
             shared queue           CC Switch
 ```
 
-**v0.2.0** spreads 12 requests over a rolling 65-second window by default. If three requests arrive together at an idle queue, the first starts immediately, the second after about 5.42 seconds and the third after 10.83 seconds. Tune the rate to your provider’s limits.
+**v0.3.0** spreads 12 requests over a rolling 65-second window by default. If three requests arrive together at an idle queue, the first starts immediately, the second after about 5.42 seconds and the third after 10.83 seconds. Tune the rate to your provider’s limits.
 
 ## Quick start
 
@@ -38,7 +38,25 @@ base_url = "http://127.0.0.1:15729/v1"
 
 6. Fully restart Codex and any CLI sessions. Send a short message and check that `forwarded_total` increases. If it stays flat, check the active provider URL again. Switching providers or reapplying CC Switch settings may overwrite it.
 
-**Undo** by restoring the old URL, restarting the clients and then pressing Ctrl+C in the proxy terminal. The program makes no configuration changes and installs no background service.
+## Optional CC Switch configuration guard
+
+**Off by default.** If CC Switch resets the URL on launch, back up the config and stop any existing queue before running one of these commands. Leave the terminal open. This program does not install a background service.
+
+```sh
+# macOS / Linux
+./codex-request-queue -guard-config "$HOME/.codex/config.toml"
+```
+
+```powershell
+# Windows PowerShell
+.\codex-request-queue.exe -guard-config "$HOME\.codex\config.toml"
+```
+
+- Every two seconds the guard checks the specified file. It requires active provider `custom`, wire API `responses`, the `PROXY_MANAGED` bearer placeholder set by CC Switch, and a reachable local upstream. Do not add this placeholder yourself.
+- Only the matching local upstream URL in a single-line `base_url` assignment is changed to the queue URL. Other fields and comments are preserved. The guard skips symlinks, files over 2 MiB, invalid TOML and unfamiliar formats. It waits at least one second after a write and checks the contents again before replacing the file. Avoid concurrent editing.
+- Check `guard_state`, `guard_repairs` and `last_guard_repair` at `/healthz`. A state of `routed` confirms the file points at the queue. Restart clients holding old settings and verify actual traffic with `forwarded_total`.
+- **Pause and switch to direct routing** by creating an empty `config.toml.queue-paused` next to the config. Wait for `paused`, restore the original URL and restart clients. The pause persists across restarts. Remove the marker to resume. Running without `-guard-config` also disables the guard.
+- **Undo** by pausing the guard, restoring the original URL and restarting clients before pressing Ctrl+C in the queue terminal. Exiting does not restore the URL.
 
 ## Settings and limits
 
@@ -76,7 +94,7 @@ Each process keeps its own counters in memory. Restarting resets them.
 
 ## Build and test
 
-Go 1.24+ with the standard library. Run these commands from a source checkout.
+Go 1.24+ with [go-toml v2](https://github.com/pelletier/go-toml) for configuration validation. Run these commands from a source checkout.
 
 ```sh
 go test ./...

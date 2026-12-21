@@ -1,4 +1,4 @@
-// Local-only Codex request queue. No third-party packages or request logging.
+// Local-only Codex request queue. Request content is never logged.
 package main
 
 import (
@@ -25,6 +25,8 @@ const period = 65 * time.Second
 
 type gate struct {
 	sync.Mutex
+	guardState, lastRepair         string
+	guardRepairs                   int
 	times                          []time.Time
 	pending                        []chan struct{}
 	limit                          int
@@ -171,7 +173,10 @@ func (g *gate) status(w http.ResponseWriter, upstream string) {
 	g.trim(time.Now())
 	data := map[string]any{
 		"service":             "codex-request-queue",
-		"version":             "0.2.0",
+		"version":             "0.3.0",
+		"guard_state":         g.guardState,
+		"guard_repairs":       g.guardRepairs,
+		"last_guard_repair":   g.lastRepair,
 		"effective_limit":     g.effective(),
 		"interval_seconds":    g.interval().Seconds(),
 		"max_retries":         g.maxRetries,
@@ -233,6 +238,7 @@ func main() {
 	limit := flag.Int("limit", capacity, "requests allowed per sliding window")
 	span := flag.Duration("window", period, "sliding window duration, e.g. 65s or 2m")
 	retries := flag.Int("retries", 2, "extra attempts for temporary HTTP 429 responses (0–5)")
+	guardPath := flag.String("guard-config", "", "opt in to repairing the CC Switch URL in this Codex config.toml")
 	flag.Parse()
 	if flag.NArg() != 0 || *retries < 0 || *retries > 5 || *port < 1 || *port > 65535 || *upstream < 1 || *upstream > 65535 || *port == *upstream || *limit < 1 || *span <= 0 {
 		fmt.Fprintln(os.Stderr, "Choose distinct ports (1–65535), a positive limit and window, and 0–5 retries.")
@@ -240,12 +246,16 @@ func main() {
 	}
 	local := "127.0.0.1:" + strconv.Itoa(*port)
 	target := "127.0.0.1:" + strconv.Itoa(*upstream)
-	g := &gate{limit: *limit, span: *span, maxRetries: *retries}
+	g := &gate{guardState: "off", limit: *limit, span: *span, maxRetries: *retries}
 	server := http.Server{Addr: local, Handler: proxy(g, target, local), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, ErrorLog: log.New(io.Discard, "", 0)}
 	ln, err := net.Listen("tcp4", local)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+	if *guardPath != "" {
+		g.guardState = "starting"
+		go (configGuard{path: *guardPath, upstream: target, queue: local}).watch(g)
 	}
 	fmt.Printf("http://%s/v1 -> http://%s/v1 | %d requests per %s\nStatus: http://%s/healthz\n", local, target, *limit, *span, local)
 	if err := server.Serve(ln); err != nil {

@@ -15,14 +15,14 @@ for os in darwin windows linux; do
     exe=codex-request-queue
     if [[ $os == windows ]]; then exe+=.exe; fi
     GOOS="$os" GOARCH="$arch" go build -buildvcs=false -trimpath -ldflags="-s -w" -o "$dir/$exe" .
-    cp LICENSE README.md README.zh-CN.md "$dir/"
+    cp LICENSE THIRD_PARTY_NOTICES README.md README.zh-CN.md "$dir/"
     if [[ $os == windows ]]; then
       (cd dist && zip -qr "$name.zip" "$name")
     else
       tar -C dist -czf "dist/$name.tar.gz" "$name"
     fi
     unlink "$dir/$exe"
-    for file in LICENSE README.md README.zh-CN.md; do unlink "$dir/$file"; done
+    for file in LICENSE THIRD_PARTY_NOTICES README.md README.zh-CN.md; do unlink "$dir/$file"; done
     rmdir "$dir"
   done
 done
